@@ -356,13 +356,14 @@ pub trait Engine {
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
 
-    /// True on pre-Volta architectures (Maxwell `0xb06f` / Pascal `0xc06f`) whose
+    /// Pre-Volta RAMFC variant for architectures (Maxwell `0xb06f` / Pascal `0xc06f`) whose
     /// instance blocks use the stock 580.178.04 pre-Volta RAMFC layout (`+0x30 = acquire_word`,
-    /// `+0x9c = 0x100`, `+0xf4 = 0x100` when `flag_3f9`/privileged else `0` without Volta's
-    /// `0x1000` bit, and `+0xac`/`+0xb8`/`+0xfc` left zero) and have no Volta subcontext
-    /// table (`+0x298..0x69f`) or fault method buffer (`+0x220/+0x224`).
-    fn uses_pre_volta_ramfc(&self, _gpu: u32) -> bool {
-        false
+    /// `+0x9c = 0x100`, Pascal-only `+0xf4 = 0x100` when `flag_3f9`/privileged else `0` without
+    /// Volta's `0x1000` bit, omitted on Maxwell per `_nv027966rm`, and `+0xac`/`+0xb8`/`+0xfc`
+    /// left zero) and have no Volta subcontext table (`+0x298..0x69f`) or fault method buffer
+    /// (`+0x220/+0x224`).
+    fn pre_volta_ramfc(&self, _gpu: u32) -> Option<image::PreVoltaRamfc> {
+        None
     }
 
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
@@ -3810,11 +3811,11 @@ impl<A: RmAlloc> Table<A> {
                 space.fault_capable && replay,
             )))
         };
-        let pre_volta = engine.uses_pre_volta_ramfc(gpu);
+        let pre_volta = engine.pre_volta_ramfc(gpu);
         let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
             apply(engine, gpu, instance, op)
         });
-        if result == status::OK && !pre_volta {
+        if result == status::OK && pre_volta.is_none() {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
         }
@@ -3844,8 +3845,8 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = if pre_volta {
-                image::ramfc_words_pre_volta(&parameters, &mut |op| {
+            result = if let Some(layout) = pre_volta {
+                image::ramfc_words_pre_volta(&parameters, layout, &mut |op| {
                     apply(engine, gpu, instance, op)
                 })
             } else {
@@ -9333,7 +9334,10 @@ mod unit_tests {
             engine_mode_84c: Some(2),
             method_buffer: Some(0xdead_beef_0000),
         };
-        let slots = image::ramfc_pre_volta_slots(&params).unwrap();
+        let (slots, len) =
+            image::ramfc_pre_volta_slots(&params, image::PreVoltaRamfc::Pascal).unwrap();
+        let slots = &slots[..len];
+        assert_eq!(slots.len(), 11);
         assert!(slots.contains(&(0x10, 0xface)));
         assert!(slots.contains(&(0x30, 0x7fff_f902)));
         assert!(slots.contains(&(0x48, 0x2345_6000)));
@@ -9351,14 +9355,26 @@ mod unit_tests {
             .iter()
             .any(|&(off, _)| matches!(off, 0xac | 0xb8 | 0xfc | 0x218 | 0x220 | 0x224)));
 
-        // Unprivileged channel with acquire timeout enabled: 0xe4=0, 0xf4=0, 0x30=acquire_word.
+        // Maxwell (GM107..GM206, stock _nv027966rm): 0xf4 is never written even with flag_3f9/privileged.
+        let (mx_slots, mx_len) =
+            image::ramfc_pre_volta_slots(&params, image::PreVoltaRamfc::Maxwell).unwrap();
+        let mx_slots = &mx_slots[..mx_len];
+        assert_eq!(mx_slots.len(), 10);
+        assert!(!mx_slots.iter().any(|&(off, _)| off == 0xf4));
+        assert!(mx_slots.contains(&(0x9c, 0x100)));
+        assert!(mx_slots.contains(&(0xe4, 0x20)));
+        assert!(mx_slots.contains(&(0xf8, 0x1000_3080)));
+
+        // Unprivileged Pascal channel with acquire timeout enabled: 0xe4=0, 0xf4=0, 0x30=acquire_word.
         let unpriv = RamfcParameters {
             acquire_timeout_enabled: true,
             privileged: false,
             flag_3f9: false,
             ..params
         };
-        let unpriv_slots = image::ramfc_pre_volta_slots(&unpriv).unwrap();
+        let (unpriv_slots, unpriv_len) =
+            image::ramfc_pre_volta_slots(&unpriv, image::PreVoltaRamfc::Pascal).unwrap();
+        let unpriv_slots = &unpriv_slots[..unpriv_len];
         assert!(unpriv_slots.contains(&(0x30, 0xf735_a902)));
         assert!(unpriv_slots.contains(&(0xe4, 0)));
         assert!(unpriv_slots.contains(&(0xf4, 0)));

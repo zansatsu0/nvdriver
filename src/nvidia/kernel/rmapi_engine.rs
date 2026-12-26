@@ -1529,6 +1529,14 @@ impl EngineArchMode {
         self.is_pre_volta()
     }
 
+    pub const fn pre_volta_ramfc(self) -> Option<nv_rs_core::rmapi::channel_image::PreVoltaRamfc> {
+        match self {
+            Self::Maxwell(_) => Some(nv_rs_core::rmapi::channel_image::PreVoltaRamfc::Maxwell),
+            Self::Pascal(_) => Some(nv_rs_core::rmapi::channel_image::PreVoltaRamfc::Pascal),
+            Self::VoltaGv100 | Self::GspRm(_) => None,
+        }
+    }
+
     pub const fn is_maxwell(self) -> bool {
         matches!(self, Self::Maxwell(_))
     }
@@ -5609,7 +5617,7 @@ impl LiveEngine {
         self.pramin_write32_checked(inst + 0x08, userd_lo)?;
         self.pramin_write32_checked(inst + 0x0c, userd_hi)?;
 
-        if pre_volta {
+        if let Some(layout) = self.arch_mode.pre_volta_ramfc() {
             let params = nv_rs_core::fifo::RamfcParameters {
                 gpfifo_va,
                 gpfifo_entries,
@@ -5624,8 +5632,9 @@ impl LiveEngine {
                 engine_mode_84c: None,
                 method_buffer: None,
             };
-            let slots = nv_rs_core::rmapi::channel_image::ramfc_pre_volta_slots(&params)?;
-            for (off, val) in slots {
+            let (slots, len) =
+                nv_rs_core::rmapi::channel_image::ramfc_pre_volta_slots(&params, layout)?;
+            for &(off, val) in &slots[..len] {
                 self.pramin_write32_checked(inst + u64::from(off), val)?;
             }
         } else {
@@ -10636,8 +10645,8 @@ impl Engine for LiveEngine {
         }
     }
 
-    fn uses_pre_volta_ramfc(&self, _gpu: u32) -> bool {
-        self.arch_mode.is_legacy_8b_runlist()
+    fn pre_volta_ramfc(&self, _gpu: u32) -> Option<nv_rs_core::rmapi::channel_image::PreVoltaRamfc> {
+        self.arch_mode.pre_volta_ramfc()
     }
 
     fn timestamp(&mut self, _gpu: u32) -> [u32; 2] {
@@ -13897,9 +13906,8 @@ impl Engine for LiveEnginePool {
         }
     }
 
-    fn uses_pre_volta_ramfc(&self, gpu: u32) -> bool {
-        self.by_gpu(gpu)
-            .is_some_and(|e| e.uses_pre_volta_ramfc(gpu))
+    fn pre_volta_ramfc(&self, gpu: u32) -> Option<nv_rs_core::rmapi::channel_image::PreVoltaRamfc> {
+        self.by_gpu(gpu).and_then(|e| e.pre_volta_ramfc(gpu))
     }
 
     fn timestamp(&mut self, gpu: u32) -> [u32; 2] {
@@ -27236,6 +27244,26 @@ mod tests {
             assert_eq!(*m.vram.get(&(inst + 0x298)).unwrap_or(&0), 0);
         });
         eng.clear_and_free();
+
+        // Maxwell (GM107..GM206, stock _nv027966rm): privileged UVM copy channel skips RAMFC 0xf4.
+        let mut mx_eng = LiveEngine::new();
+        mx_eng.active = true;
+        mx_eng.gpu_id = 63;
+        mx_eng.pci = mock.pci();
+        mx_eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        mx_eng.vram_floor = floor;
+        mx_eng.vram_cursor = cursor;
+        let mx_pde3 = mx_eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let mx_inst = mx_eng
+            .uvm_bind_ce_channel(uvm_chid, mx_pde3, 0x1_0000_0000, 1024, 0x20_0000)
+            .unwrap();
+        mock.with(|m| {
+            assert_eq!(*m.vram.get(&(mx_inst + 0x9c)).unwrap_or(&0), 0x100);
+            assert_eq!(*m.vram.get(&(mx_inst + 0xe4)).unwrap_or(&0), 0x20);
+            assert_eq!(*m.vram.get(&(mx_inst + 0xf8)).unwrap_or(&0), 0x1000_3080);
+            assert_eq!(*m.vram.get(&(mx_inst + 0xf4)).unwrap_or(&0), 0);
+        });
+        mx_eng.clear_and_free();
     }
 
     #[test]

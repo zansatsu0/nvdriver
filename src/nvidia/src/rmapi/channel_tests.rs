@@ -99,7 +99,7 @@ pub(super) struct RecordingEngine {
     unavailable_userd_block: Option<u32>,
     pinned_userd_block_owner: Option<(u32, u64)>,
     reserved_group_range: Option<(u32, u32)>,
-    pre_volta_ramfc: bool,
+    pre_volta_ramfc: Option<crate::rmapi::channel_image::PreVoltaRamfc>,
     instances: u64,
     /// Method buffers the core handed back for reuse.
     pub reused: Vec<u64>,
@@ -153,7 +153,7 @@ impl Default for RecordingEngine {
             reused: Vec::new(),
             pinned_userd_block_owner: None,
             reserved_group_range: None,
-            pre_volta_ramfc: false,
+            pre_volta_ramfc: None,
             instances: 0,
             bar0: BTreeMap::new(),
             irq: None,
@@ -202,7 +202,7 @@ impl Engine for RecordingEngine {
         self.reserved_group_range
             .is_some_and(|(base, end)| (base..end).contains(&group))
     }
-    fn uses_pre_volta_ramfc(&self, _: u32) -> bool {
+    fn pre_volta_ramfc(&self, _: u32) -> Option<crate::rmapi::channel_image::PreVoltaRamfc> {
         self.pre_volta_ramfc
     }
     fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
@@ -8872,8 +8872,11 @@ fn rm_channel_id_allocation_skips_reserved_uvm_ce_chid_range() {
 
 #[test]
 fn pascal_pre_volta_channel_instance_uses_pre_volta_ramfc_and_skips_subcontext() {
+    use crate::rmapi::channel_image::PreVoltaRamfc;
+
     let mut world = World::new();
-    world.engine.pre_volta_ramfc = true;
+    world.engine.pre_volta_ramfc = Some(PreVoltaRamfc::Pascal);
+    world.engine.policy.flag_3f9 = true;
     world.compute_group(TSG, SHARE);
     assert_eq!(
         world
@@ -8890,15 +8893,38 @@ fn pascal_pre_volta_channel_instance_uses_pre_volta_ramfc_and_skips_subcontext()
         .instance
         .address;
 
-    // Pre-Volta RAMFC words are emitted without Volta's 0x1000 PBENTRY trap bit,
-    // without Volta-only 0xac/0xb8/0xfc/0x218/0x220/0x224 slots, and without the
-    // Volta subcontext table (+0x298 / +0x2a0).
+    // Pre-Volta Pascal RAMFC words are emitted with 0xf4=0x100 (stock _nv027965rm) and without
+    // Volta's 0x1000 PBENTRY trap bit, without Volta-only 0xac/0xb8/0xfc/0x218/0x220/0x224
+    // slots, and without the Volta subcontext table (+0x298 / +0x2a0).
     assert_eq!(world.engine.word(inst, 0x10), Some(0xface));
     assert_eq!(world.engine.word(inst, 0x30), Some(0x7fff_f902));
     assert_eq!(world.engine.word(inst, 0x84), Some(0x2040_0000));
     assert_eq!(world.engine.word(inst, 0x9c), Some(0x100));
-    assert_eq!(world.engine.word(inst, 0xf4).unwrap_or(0) & 0x1000, 0);
+    assert_eq!(world.engine.word(inst, 0xf4), Some(0x100));
     assert_eq!(world.engine.word(inst, 0xf8), Some(0x1000_3080));
+
+    // Maxwell (GM107..GM206, stock _nv027966rm): 0xf4 remains zero even with flag_3f9 set.
+    let mut maxwell = World::new();
+    maxwell.engine.pre_volta_ramfc = Some(PreVoltaRamfc::Maxwell);
+    maxwell.engine.policy.flag_3f9 = true;
+    maxwell.compute_group(TSG, SHARE);
+    assert_eq!(
+        maxwell
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let mx_inst = maxwell
+        .node
+        .classes
+        .channels
+        .channel(maxwell.client, CH0)
+        .expect("allocated Maxwell channel")
+        .instance
+        .address;
+    assert_eq!(maxwell.engine.word(mx_inst, 0x9c), Some(0x100));
+    assert_eq!(maxwell.engine.word(mx_inst, 0xf4), Some(0));
+    assert_eq!(maxwell.engine.word(mx_inst, 0xf8), Some(0x1000_3080));
     for zero_ramfc in [0xac, 0xb8, 0xfc] {
         assert_eq!(
             world.engine.word(inst, zero_ramfc),
