@@ -8381,6 +8381,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.gm107_video_is_sys2clk =
                 nv_rs_core::gpu::maxwell_clock::gm107_video_is_sys2clk(facts.arch(), try_rd);
             refresh_live_pcie_link_caps(facts, pci);
+            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+                refresh_live_gp100_nvlink_mask(facts, &try_rd);
+            }
             populate_live_inforom(gpu_id, pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
@@ -12410,6 +12413,76 @@ fn refresh_live_fb_geometry(facts: &mut GpuFacts, try_rd: &impl Fn(u64) -> Optio
             facts.ecc_active_subp_mask = Some(geo.active_subp_mask);
         }
     }
+}
+
+/// Refreshes `facts.active_nvlink_mask` from live `NV_PNVL_LINK_STATE` BAR0 registers on GP100 so
+/// first-open UVM registration inside [`activate_legacy_runtime`] sees active NVLink links before
+/// `nv_rs_rmapi_gpu_attach_registers` runs.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn refresh_live_gp100_nvlink_mask(facts: &mut GpuFacts, try_rd: &impl Fn(u64) -> Option<u32>) {
+    let words: [u32; nv_rs_core::rmapi::node::NVLINK_STATE_REGISTERS.len()] =
+        core::array::from_fn(|i| {
+            let off = u64::from(nv_rs_core::rmapi::node::NVLINK_STATE_REGISTERS[i]);
+            try_rd(off).unwrap_or(u32::MAX)
+        });
+    facts.active_nvlink_mask = nv_rs_core::rmapi::node::active_nvlink_mask_from_link_states(
+        &words,
+        facts.active_nvlink_mask,
+    );
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn gp100_nvlink_mask_refreshes_before_attach_for_uvm_registration() {
+    use nv_rs_core::rmapi::node::NVLINK_STATE_REGISTERS;
+    use nv_rs_core::rmapi::providers::kernel_ce::CeMapping;
+
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+    assert_eq!(facts.active_nvlink_mask, 0);
+
+    // First-open SXM2 GP100: links 0..4 active (state == 3), links 4..6 absent/faulting.
+    refresh_live_gp100_nvlink_mask(&mut facts, &|off| match off as u32 {
+        x if x == NVLINK_STATE_REGISTERS[0] => Some(0x890a_0003),
+        x if x == NVLINK_STATE_REGISTERS[1] => Some(0x890a_0003),
+        x if x == NVLINK_STATE_REGISTERS[2] => Some(0x890a_0003),
+        x if x == NVLINK_STATE_REGISTERS[3] => Some(0x890a_0003),
+        x if x == NVLINK_STATE_REGISTERS[4] => Some(0xbadf_0100),
+        _ => None,
+    });
+    assert_eq!(facts.active_nvlink_mask, 0x0f);
+
+    // Confirm the refreshed mask drives NVLink CE caps (not PCIe-only caps) on GP100.
+    let mut regs = [0x0fu32; 11];
+    regs[0] = 2;
+    regs[1] = 3;
+    regs[2] = 4;
+    regs[3] = 5;
+    regs[9] = (1 << 30) | 2;
+    regs[10] = (1 << 30) | 3;
+    let mapping = CeMapping::from_registers_for_arch([0x130, 0, 0xa1], &regs).unwrap();
+    let mut params = [0u8; 0x84];
+    assert_eq!(
+        nv_rs_core::rmapi::gpu::ce_all_caps_for_arch(
+            [0x130, 0, 0xa1],
+            facts.active_nvlink_mask,
+            &mapping,
+            &mut params,
+        ),
+        nv_rs_core::rmapi::status::OK
+    );
+    assert_eq!(params[0x80], 0x3f);
+    assert_eq!(nv_rs_core::le::get::u16(&params, 8), Some(0x03f0));
+
+    // Transient PRI fault / read error preserves prior active bit; an explicit non-3 state clears it.
+    refresh_live_gp100_nvlink_mask(&mut facts, &|off| match off as u32 {
+        x if x == NVLINK_STATE_REGISTERS[0] => None,
+        x if x == NVLINK_STATE_REGISTERS[1] => Some(0xbadf_1234),
+        x if x == NVLINK_STATE_REGISTERS[2] => Some(0x0000_0000),
+        x if x == NVLINK_STATE_REGISTERS[3] => Some(0x890a_0003),
+        _ => Some(0),
+    });
+    assert_eq!(facts.active_nvlink_mask, 0x0b);
 }
 
 /// Boards with parts fused off, with the words of `fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa`

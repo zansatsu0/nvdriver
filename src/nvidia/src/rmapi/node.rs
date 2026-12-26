@@ -59,6 +59,25 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 const MIRRORED_DEVICE: (u32, u32) = (crate::rmapi::gpu::CLASS_DEVICE, 0xe0ac20);
 const MIRRORED_SUBDEVICE: (u32, u32) = (crate::rmapi::gpu::CLASS_SUBDEVICE, 0x4b01b3);
 
+/// `NV_PNVL_LINK_STATE` BAR0 offsets for NVLink links `0..6` (GP100 / GV100).
+pub const NVLINK_STATE_REGISTERS: [u32; 6] = [
+    0xa1_0000, 0xa1_8000, 0xa2_0000, 0xa2_8000, 0xa3_0000, 0xa3_8000,
+];
+
+/// Decodes active NVLink link bitmask (`(word & 0xff) == 3`) from link-state
+/// register reads, preserving `previous` bits for links whose read faulted.
+pub fn active_nvlink_mask_from_link_states(words: &[u32], previous: u32) -> u32 {
+    let mut mask = 0u32;
+    for (link, &val) in words.iter().take(6).enumerate() {
+        if crate::gpu::bar0_poll::is_pri_fault_word(val) {
+            mask |= previous & (1u32 << link);
+        } else if (val & 0xff) == 3 {
+            mask |= 1u32 << link;
+        }
+    }
+    mask
+}
+
 /// BAR0 registers the kernel adapter reads, read-only, at the first open of a GV100's
 /// device node, in this order: the two words of the original's attach-time display fuse
 /// query (`class_db::REGISTERS`), the PCE-LCE words of the copy-engine class update
@@ -95,12 +114,12 @@ pub const ATTACH_REGISTERS: [u32; 47] = [
     0x21c48,
     0x21c4c,
     0x9a_050c,
-    0xa1_0000,
-    0xa1_8000,
-    0xa2_0000,
-    0xa2_8000,
-    0xa3_0000,
-    0xa3_8000,
+    NVLINK_STATE_REGISTERS[0],
+    NVLINK_STATE_REGISTERS[1],
+    NVLINK_STATE_REGISTERS[2],
+    NVLINK_STATE_REGISTERS[3],
+    NVLINK_STATE_REGISTERS[4],
+    NVLINK_STATE_REGISTERS[5],
     0x2_0400,
     super::gpu::FbGeometry::REGISTERS[0],
     super::gpu::FbGeometry::REGISTERS[1],
@@ -7324,14 +7343,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let gpc_mask = crate::rmapi::gpu::GrFloorsweeping::read_gpc_mask(fs_words[0], fs_words[2]);
         facts.gpc_mask = gpc_mask.or(facts.gpc_mask);
         facts.update_ecc_enabled(values[22]);
-        let mut active_nvlink_mask = 0u32;
-        for (link, &val) in values[23..29].iter().enumerate() {
-            if failed(val) {
-                active_nvlink_mask |= facts.active_nvlink_mask & (1u32 << link);
-            } else if (val & 0xff) == 3 {
-                active_nvlink_mask |= 1u32 << link;
-            }
-        }
+        let active_nvlink_mask =
+            active_nvlink_mask_from_link_states(&values[23..29], facts.active_nvlink_mask);
         facts.active_nvlink_mask = active_nvlink_mask;
         let arch = facts.arch();
         let mapping = if facts.pci_device_id == 0x15f8_10de
